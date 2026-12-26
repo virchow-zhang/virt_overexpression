@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "virt_overexpression"
-version = "0.1.0"
+dynamic = ["version"]
 description = "CUDA-native single-cell virtual gene overexpression. GPU-accelerated implementation based on the scTenifold framework — the OE companion to virt_knock."
 readme = "README.md"
 license = {text = "MIT"}
@@ -34,7 +34,7 @@ dependencies = [
     "scipy>=1.10",
     "torch>=2.0",
     "tqdm>=4.60",
-    "virt_knock>=0.2.0",
+    "virt_knock==0.6.3",
 ]
 
 [project.optional-dependencies]
@@ -58,3 +58,6 @@ include = ["virt_overexpression*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+
+[tool.setuptools.dynamic]
+version = {attr = "virt_overexpression.__version__"}
