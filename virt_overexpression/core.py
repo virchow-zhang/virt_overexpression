@@ -1,347 +1,230 @@
-"""
-Core algorithm: virtual overexpression pipeline with CUDA acceleration.
+"""Virtual edge-weight perturbations on virt_knock 0.6.3 regulator-by-target networks."""
 
-Models gene overexpression by amplifying the positive incoming regulatory
-edges of the target gene in the consensus WT tensor.  This implements the
-three-level strategy from the R scTenifoldOverexpression workflow:
+from __future__ import annotations
 
-    Level 1 — Amplify positive edges in the target gene's row (incoming).
-    Level 2 — Fall back to the target gene's column (outgoing).
-    Level 3 — Correlation-based edge imputation from expression data.
-
-Reference
----------
-Osorio, D. et al. (2022). scTenifoldKnk: An efficient virtual knockout tool
-for gene function predictions via single-cell gene regulatory network
-perturbation. Patterns, 3(3), 100434.
-"""
-
-import time
 import warnings
-from typing import List, Optional
 
 import numpy as np
 import pandas as pd
-import torch
-from scipy import stats
-
-# Reuse virt_knock's GPU-accelerated pipeline steps
-from virt_knock.core import (
-    run_qc,
-    build_pc_networks,
-    tensor_decompose_mean,
-    strict_direction,
-    manifold_alignment,
-    differential_regulation,
-    cal_fdr,
-    _tlog,
-    DEVICE,
-    DTYPE,
-    N_COMP,
-    Q_THRESH,
-    STRICT_LAMBDA,
-    MA_DIM,
-    DEFAULT_RANDOM_SEED,
-)
-
-try:
-    from tqdm import tqdm
-    _HAS_TQDM = True
-except ImportError:
-    _HAS_TQDM = False
-
-warnings.filterwarnings("ignore")
-
-# ─── Overexpression ──────────────────────────────────────────────────────────
+from scipy.stats import rankdata
+from virt_knock import differential_regulation, manifold_alignment, scTenifoldKnkCUDA
 
 OE_FOLD = 2.0
-OE_MAX_CORR_GENES = 50
-OE_CORR_BASE_QUANTILE = 0.75
-OE_MIN_EDGE_WEIGHT = 0.1
 
 
-def _corr_fallback(
-    gene: str,
-    expression_data: pd.DataFrame,
-    wt_tensor: pd.DataFrame,
-    base_quantile: float = OE_CORR_BASE_QUANTILE,
-    max_genes: int = OE_MAX_CORR_GENES,
-    min_edge: float = OE_MIN_EDGE_WEIGHT,
-) -> np.ndarray:
-    """Level 3 fallback: impute positive edges via Spearman correlation.
+def _targets(genes):
+    names = [genes] if isinstance(genes, str) else list(genes)
+    if not names or not all(isinstance(g, str) and g.strip() for g in names):
+        raise ValueError("Supply at least one nonempty gene symbol")
+    return list(dict.fromkeys(names))
 
-    Computes Spearman correlation between the target gene's expression
-    and all other genes, then assigns edge weights proportional to the
-    top correlated genes using the global positive-edge quantile as a
-    baseline.
-    """
-    expr_log = np.log1p(expression_data.values.astype(np.float64))
-    target_idx = expression_data.index.get_loc(gene)
-    target_expr = expr_log[target_idx, :]
 
-    corrs = np.full(expr_log.shape[0], np.nan)
-    for i in range(expr_log.shape[0]):
-        corrs[i] = stats.spearmanr(expr_log[i, :], target_expr)[0]
-    corrs[target_idx] = np.nan
+def _settings(fold, direction, fallback):
+    if isinstance(fold, (bool, np.bool_)) or not np.isfinite(float(fold)) or float(fold) < 1:
+        raise ValueError("oe_fold must be finite and >= 1 (1 is the identity control)")
+    if direction not in ("incoming", "outgoing"):
+        raise ValueError("edge_direction must be incoming or outgoing")
+    if fallback not in ("none", "opposite", "correlation"):
+        raise ValueError("fallback must be none, opposite or correlation")
 
-    abs_corrs = np.abs(corrs)
-    candidate_order = np.argsort(abs_corrs)[::-1]
-    candidate_order = candidate_order[np.isfinite(abs_corrs[candidate_order])]
-    top_candidates = candidate_order[:max_genes]
 
-    global_pos = wt_tensor.values[np.isfinite(wt_tensor.values) & (wt_tensor.values > 0)]
-    base_weight = (
-        np.quantile(global_pos, base_quantile)
-        if len(global_pos) > 0
-        else 1.0
-    )
-    if not np.isfinite(base_weight) or base_weight <= 0:
-        base_weight = 1.0
+def _validate_expression(data):
+    if not isinstance(data, pd.DataFrame) or data.empty:
+        raise ValueError("Expected a nonempty genes x cells DataFrame")
+    if not data.index.is_unique or not all(isinstance(g, str) and g.strip() for g in data.index):
+        raise ValueError("Gene symbols must be nonempty, unique strings")
+    vals = data.to_numpy()
+    if vals.dtype.kind not in "iuf" or not np.isfinite(vals).all() or vals.min() < 0:
+        raise ValueError("Expression values must be finite and nonnegative")
 
-    top_corrs = abs_corrs[top_candidates]
-    corr_max = top_corrs.max()
-    if corr_max <= 0:
-        corr_max = 1.0
 
-    result = np.zeros(len(expression_data.index), dtype=np.float64)
-    for rank, idx in enumerate(top_candidates):
-        scaled = top_corrs[rank] / corr_max
-        result[idx] = base_weight * max(scaled, min_edge)
+def _correlations(expression, genes, target, allowed):
+    """Return up to 50 positive Spearman coefficients, indexed in WT order."""
+    if not genes.isin(expression.index).all():
+        raise ValueError("Expression matrix is missing WT genes")
+    pos = expression.index.get_indexer(genes)
+    data = expression.to_numpy()
+    y = rankdata(data[pos[target]])
+    y -= y.mean()
+    length = np.linalg.norm(y)
+    if length == 0:
+        return []
+    y /= length
+    candidates = np.flatnonzero(allowed)
+    ranked = []
+    for start in range(0, len(candidates), 256):
+        idx = candidates[start:start + 256]
+        rows = rankdata(data[pos[idx]], axis=1)
+        rows -= rows.mean(axis=1, keepdims=True)
+        denom = np.linalg.norm(rows, axis=1)
+        rho = np.divide(rows @ y, denom, out=np.zeros_like(denom), where=denom > 0)
+        ranked.extend((int(i), float(r)) for i, r in zip(idx, rho) if r > 1e-12)
+    return sorted(ranked, key=lambda pair: (-pair[1], genes[pair[0]]))[:50]
 
-    return result
+
+def _positive_scale(wt):
+    # Do not invent a unit-sized edge if the entire WT has no positive weights.
+    positive = wt[wt > 0]
+    return float(np.quantile(positive, .75)) if positive.size else 0.0
 
 
 def virtual_overexpression(
     wt_tensor: pd.DataFrame,
-    oe_genes: List[str],
+    oe_genes: str | list[str],
     oe_fold: float = OE_FOLD,
-    expression_data: Optional[pd.DataFrame] = None,
+    expression_data: pd.DataFrame | None = None,
     verbose: bool = True,
+    *,
+    edge_direction: str = "incoming",
+    fallback: str = "opposite",
 ) -> pd.DataFrame:
-    """Simulate virtual overexpression by amplifying regulatory edges.
+    """Scale positive WT edges once. WT rows are regulators, columns are targets.
 
-    Strategy (mirrors the R scTenifoldOverexpression implementation):
-
-        1. For each OE gene, inspect its **row** in the WT tensor
-           (incoming regulatory edges from all other genes).
-        2. If positive edges exist → multiply them by ``oe_fold``.
-        3. If the row has no positive edges, fall back to the **column**
-           (outgoing edges) and use those as the target.
-        4. If neither row nor column has positive edges, impute edges
-           via Spearman correlation from ``expression_data`` (if provided).
-
-    Parameters
-    ----------
-    wt_tensor : pd.DataFrame
-        Consensus WT adjacency matrix (genes × genes).  ``wt_tensor[i,j]``
-        represents the influence of gene *j* on gene *i* after strict
-        direction and transposition (i.e. row = incoming regulation).
-    oe_genes : list of str
-        Gene name(s) to overexpress.
-    oe_fold : float
-        Overexpression fold factor (default: 2.0).  Positive edges of the
-        target gene are multiplied by this value.
-    expression_data : pd.DataFrame, optional
-        Genes × cells expression matrix (post-QC).  Only needed for the
-        correlation-based Level 3 fallback.
-    verbose : bool
-        Print progress messages.
-
-    Returns
-    -------
-    pd.DataFrame
-        Overexpressed tensor with same index/columns as *wt_tensor*.
+    The optional opposite-axis fallback updates that axis in place. Explicit
+    correlation mode may add edges to empty positions on the preferred axis.
+    Per-target decisions are available in result.attrs["oe_actions"].
     """
-    oe = wt_tensor.copy()
-    n_genes = len(oe.index)
-
-    for g in oe_genes:
-        if g not in oe.index:
-            if verbose:
-                print(f"  [OE] Warning: '{g}' not found in WT tensor, skipping")
-            continue
-
-        row = oe.loc[g, :].values.copy()
-        pos_mask = (row > 0) & np.isfinite(row)
-
-        # Level 1: amplify positive incoming edges in the row
-        if pos_mask.any():
-            row[pos_mask] *= oe_fold
-            if verbose:
-                n_pos = pos_mask.sum()
-                print(f"  [OE] {g}: {n_pos}/{n_genes} positive incoming edges ×{oe_fold}")
-
-        # Level 2: fall back to the column (outgoing edges)
+    names = _targets(oe_genes)
+    _settings(oe_fold, edge_direction, fallback)
+    fold = float(oe_fold)
+    genes = wt_tensor.index
+    if (wt_tensor.empty or not genes.is_unique or not genes.equals(wt_tensor.columns)
+            or not all(isinstance(g, str) and g.strip() for g in genes)):
+        raise ValueError("WT requires identical ordered axes of unique gene symbols")
+    missing = [g for g in names if g not in genes]
+    if missing:
+        raise ValueError(f"Unknown OE genes: {missing}")
+    wt = wt_tensor.to_numpy(dtype=float)
+    if not np.isfinite(wt).all() or np.any(np.diag(wt) != 0):
+        raise ValueError("WT must be finite with a zero diagonal")
+    out = wt.copy()
+    actions = {}
+    scale = None
+    for gene in names:
+        i = genes.get_loc(gene)
+        incoming = edge_direction == "incoming"
+        primary = wt[:, i] if incoming else wt[i, :]
+        other = wt[i, :] if incoming else wt[:, i]
+        choice = edge_direction
+        count = 0
+        if fold == 1:
+            choice = "identity"
+        elif (primary > 0).any() or (fallback != "none" and (other > 0).any()):
+            if not (primary > 0).any():
+                incoming = not incoming
+                choice = "incoming" if incoming else "outgoing"
+            src = wt[:, i] if incoming else wt[i, :]
+            dest = out[:, i] if incoming else out[i, :]
+            mask = src > 0
+            # Always read original weights, even where two targets share an edge.
+            dest[mask] = src[mask] * fold
+            count = int(mask.sum())
+        elif fallback == "correlation" and expression_data is not None:
+            if scale is None:
+                _validate_expression(expression_data)
+                scale = _positive_scale(wt)
+            allowed = primary == 0
+            allowed[i] = False
+            hits = _correlations(expression_data, genes, i, allowed) if scale else []
+            dest = out[:, i] if incoming else out[i, :]
+            for j, r in hits:
+                dest[j] = scale * (fold - 1) * (r / hits[0][1])
+            count = len(hits)
+            choice = "correlation" if hits else "unchanged"
         else:
-            col = oe[g].values.copy()
-            pos_mask_col = (col > 0) & np.isfinite(col)
-            if pos_mask_col.any():
-                col[pos_mask_col] *= oe_fold
-                row = col
-                if verbose:
-                    n_pos = pos_mask_col.sum()
-                    print(f"  [OE] {g}: no positive incoming, "
-                          f"using {n_pos} outgoing edges ×{oe_fold}")
-            # Level 3: correlation-based imputation
-            elif expression_data is not None and g in expression_data.index:
-                if verbose:
-                    print(f"  [OE] {g}: no positive edges found, "
-                          f"falling back to correlation imputation")
-                row = _corr_fallback(g, expression_data, wt_tensor)
-                # Apply fold to imputed edges
-                pos_mask = (row > 0) & np.isfinite(row)
-                if pos_mask.any():
-                    row[pos_mask] *= oe_fold
-            else:
-                if verbose:
-                    print(f"  [OE] {g}: no positive edges found, leaving unchanged")
-
-        oe.loc[g, :] = row
-
-    np.fill_diagonal(oe.values, 0)
-    return oe
+            choice = "unchanged"
+        actions[gene] = {"action": choice, "edges": count}
+        if verbose:
+            print(f"  [OE] {gene}: {choice}, {count} edges, fold={fold:g}")
+    if not np.isfinite(out).all():
+        raise ValueError("oe_fold produced non-finite weights")
+    result = pd.DataFrame(out, index=genes, columns=wt_tensor.columns)
+    result.attrs["oe_actions"] = actions
+    return result
 
 
-# ─── High-level API ──────────────────────────────────────────────────────────
+def _neutral(genes):
+    return pd.DataFrame({
+        "Gene": genes, "Distance": 0., "boxcox_transformed_distance": 0.,
+        "Z": 0., "FC": 0., "p-value": 1., "adjusted_p-value": 1.,
+    })
+
 
 class scTenifoldOECUDA:
-    """Virtual overexpression workflow (CUDA-accelerated).
+    """Build one WT via virt_knock.prepare(), then run one or more OE scenarios.
 
-    Reuses virt_knock's GPU pipeline for QC, PC-network construction,
-    tensor decomposition, manifold alignment, and differential regulation.
-    The only substitution is Step 4: ``virtual_knockout`` → ``virtual_overexpression``.
-
-    Parameters
-    ----------
-    data : pd.DataFrame
-        genes × cells expression matrix.
-    oe_genes : str or list of str
-        Gene name(s) to overexpress.
-    oe_fold : float
-        Overexpression fold factor (default: 2.0).
-    n_nets : int
-        Number of bootstrap PC networks.
-    n_samp_cells : int or None
-        Cells per subsample (None = all cells).
-    n_comp : int
-        PC components per gene regression.
-    q : float
-        Quantile threshold for edge pruning.
-    strict_lambda : float
-        Direction pruning strength (0 = off).
-    ma_dim : int
-        Manifold alignment dimension.
-    random_state : int
-        Seed for reproducibility.
-    qc_kws : dict, optional
-        Keyword arguments forwarded to :func:`run_qc`.
+    Input is raw counts in genes × cells order. Pass oe_genes to run() to reuse
+    a prepared WT with different targets. Network options are fixed at creation.
     """
 
     def __init__(
-        self,
-        data: pd.DataFrame,
-        oe_genes: List[str],
-        oe_fold: float = OE_FOLD,
-        n_nets: int = 10,
-        n_samp_cells: Optional[int] = 500,
-        n_comp: int = N_COMP,
-        q: float = Q_THRESH,
-        strict_lambda: float = STRICT_LAMBDA,
-        ma_dim: int = MA_DIM,
-        random_state: int = DEFAULT_RANDOM_SEED,
-        qc_kws: Optional[dict] = None,
+        self, data, oe_genes, oe_fold=OE_FOLD, n_nets=10, n_samp_cells=500,
+        n_comp=3, q=.9, strict_lambda=0., ma_dim=2, random_state=42, qc_kws=None,
+        *, edge_direction="incoming", fallback="opposite", cpm=True,
+        pc_method="exact", td_method="cp", td_k=3, td_max_iter=1000,
+        rng_mode="r", prior_network=None, empirical_null=False,
     ):
+        _validate_expression(data)
+        self.oe_genes = _targets(oe_genes)
+        _settings(oe_fold, edge_direction, fallback)
+        if n_nets < 1 or n_comp < 2 or ma_dim < 1 or not 0 <= q <= 1 or not 0 <= strict_lambda <= 1:
+            raise ValueError("Invalid network count, component count, dimension, q or strict_lambda")
+        if n_samp_cells is not None and n_samp_cells <= n_comp:
+            raise ValueError("Sample size must exceed n_comp")
+        if pc_method == "randomized" and (n_comp > 13 or (n_samp_cells or data.shape[1]) < 13):
+            raise ValueError("virt_knock 0.6.3 randomized PCR requires >=13 cells and <=13 components")
         self.data = data
-        self.oe_genes = oe_genes if isinstance(oe_genes, list) else [oe_genes]
-        self.oe_fold = oe_fold
-        self.n_nets = n_nets
-        self.n_samp_cells = n_samp_cells
-        self.n_comp = n_comp
-        self.q = q
-        self.strict_lambda = strict_lambda
+        self.oe_fold = float(oe_fold)
+        self.edge_direction = edge_direction
+        self.fallback = fallback
         self.ma_dim = ma_dim
-        self.random_state = random_state
-        self.qc_kws = qc_kws or {}
-
-        # Intermediate results
-        self.qc_data: Optional[pd.DataFrame] = None
-        self.networks: Optional[List[np.ndarray]] = None
-        self.wt_tensor: Optional[pd.DataFrame] = None
-        self.oe_tensor: Optional[pd.DataFrame] = None
-        self.ma_result: Optional[pd.DataFrame] = None
-        self.d_reg: Optional[pd.DataFrame] = None
-
-    def run(self) -> pd.DataFrame:
-        """Execute the full pipeline and return differential regulation table."""
-        t_total = time.perf_counter()
-
-        # 1. QC
-        _tlog("Step 1/6: Quality Control")
-        t0 = time.perf_counter()
-        self.qc_data = run_qc(self.data, **self.qc_kws)
-        _tlog(f"  → {self.qc_data.shape[0]} genes × {self.qc_data.shape[1]} cells "
-              f"({time.perf_counter()-t0:.1f}s)")
-
-        missing = [g for g in self.oe_genes if g not in self.qc_data.index]
-        if missing:
-            raise ValueError(f"OE genes not found after QC: {missing}")
-
-        # 2. PC networks
-        _tlog("Step 2/6: PC Network Construction (CUDA)")
-        t0 = time.perf_counter()
-        self.networks = build_pc_networks(
-            self.qc_data,
-            n_nets=self.n_nets,
-            n_samp_cells=self.n_samp_cells,
-            n_comp=self.n_comp,
-            q=self.q,
-            random_state=self.random_state,
+        self.empirical_null = empirical_null
+        self.n_nets, self.n_samp_cells, self.n_comp = n_nets, n_samp_cells, n_comp
+        self.q, self.strict_lambda, self.random_state = q, strict_lambda, random_state
+        self.qc_kws = dict(qc_kws or {})
+        self._network = scTenifoldKnkCUDA(
+            data=data, n_nets=n_nets, n_samp_cells=n_samp_cells,
+            n_comp=n_comp, q=q, strict_lambda=strict_lambda, random_state=random_state,
+            qc_kws=self.qc_kws, pc_method=pc_method, td_method=td_method,
+            td_k=td_k, td_max_iter=td_max_iter, cpm=cpm, rng_mode=rng_mode,
+            prior_network=prior_network, direction=False,
         )
-        _tlog(f"  → {len(self.networks)} networks ({time.perf_counter()-t0:.1f}s)")
+        self.qc_data = self.wt_tensor = self.oe_tensor = None
+        self.networks = self.ma_result = self.d_reg = None
 
-        # 3. Tensor decomposition
-        _tlog("Step 3/6: Tensor Decomposition")
-        t0 = time.perf_counter()
-        self.wt_tensor = tensor_decompose_mean(
-            self.networks, self.qc_data.index.to_numpy()
-        )
-        del self.networks
-        _tlog(f"  → WT tensor {self.wt_tensor.shape} ({time.perf_counter()-t0:.1f}s)")
+    def prepare(self):
+        """Prepare the regulator-by-target WT once, without invoking KO."""
+        if self.wt_tensor is None:
+            self._network.prepare()
+            self.qc_data = self._network.qc_counts
+            self.wt_tensor = self._network.wt_tensor
+        return self
 
-        wt_arr = strict_direction(self.wt_tensor.values, self.strict_lambda).T.copy()
-        np.fill_diagonal(wt_arr, 0)
-        self.wt_tensor = pd.DataFrame(
-            wt_arr, index=self.wt_tensor.index, columns=self.wt_tensor.columns
-        )
-
-        # 4. Overexpression
-        _tlog(f"Step 4/6: Virtual Overexpression of {self.oe_genes} (×{self.oe_fold})")
-        t0 = time.perf_counter()
+    def run(self, oe_genes=None):
+        """Run a joint OE, always reading from the same unperturbed network."""
+        names = self.oe_genes if oe_genes is None else _targets(oe_genes)
+        self.oe_tensor = self.ma_result = self.d_reg = None
+        self.prepare()
+        wt = self.wt_tensor
+        if self.ma_dim >= 2 * len(wt):
+            raise ValueError("ma_dim must be smaller than twice the gene count")
         self.oe_tensor = virtual_overexpression(
-            self.wt_tensor,
-            self.oe_genes,
-            oe_fold=self.oe_fold,
-            expression_data=self.qc_data,
+            wt, names, self.oe_fold, self.qc_data, edge_direction=self.edge_direction,
+            fallback=self.fallback,
         )
-        _tlog(f"  → OE tensor {self.oe_tensor.shape} ({time.perf_counter()-t0:.1f}s)")
-
-        # 5. Manifold alignment
-        _tlog("Step 5/6: Manifold Alignment (GPU)")
-        t0 = time.perf_counter()
-        self.ma_result = manifold_alignment(
-            self.wt_tensor, self.oe_tensor, d=self.ma_dim
-        )
-        _tlog(f"  → {self.ma_result.shape} ({time.perf_counter()-t0:.1f}s)")
-
-        # 6. Differential regulation
-        _tlog("Step 6/6: Differential Regulation")
-        t0 = time.perf_counter()
-        self.d_reg = differential_regulation(
-            self.ma_result,
-            n_ko_genes=len(self.oe_genes),
-            ko_genes=self.oe_genes,
-        )
-        _tlog(f"  → {self.d_reg.shape[0]} genes tested ({time.perf_counter()-t0:.1f}s)")
-
-        _tlog(f"Total: {time.perf_counter()-t_total:.1f}s")
+        actions = self.oe_tensor.attrs["oe_actions"]
+        active = [name for name in names if actions[name]["edges"]]
+        if not active or np.array_equal(wt.to_numpy(), self.oe_tensor.to_numpy()):
+            warnings.warn("No effective OE perturbation; returning neutral scores", stacklevel=2)
+            self.d_reg = _neutral(wt.index)
+        else:
+            if len(active) == len(wt):
+                raise ValueError("At least one non-perturbed gene is required")
+            self.ma_result = manifold_alignment(wt, self.oe_tensor, d=self.ma_dim)
+            self.d_reg = differential_regulation(
+                self.ma_result, ko_genes=active, empirical_null=self.empirical_null,
+            )
+            if not np.isfinite(self.d_reg.drop(columns="Gene").to_numpy()).all():
+                raise ValueError("Undefined differential regulation statistics; check baseline variance")
+        self.d_reg.attrs["oe_actions"] = actions
         return self.d_reg

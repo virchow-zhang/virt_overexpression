@@ -1,163 +1,144 @@
-"""Command-line interface for virt_overexpression."""
+"""Single and joint overexpression CLI, with shared batch options."""
 
 import argparse
-import os
-import sys
-import time
 from datetime import datetime
+import json
+from pathlib import Path
 
 import pandas as pd
+import virt_knock
 
-from .core import scTenifoldOECUDA
+from . import __version__, run_enrichment_all, scTenifoldOECUDA
+
+
+def parser_for(batch=False):
+    p = argparse.ArgumentParser(description="Virtual overexpression on genes x cells counts")
+    p.add_argument("--version", action="version", version=__version__)
+    p.add_argument("-i", "-m", "--input", "--matrix", required=True)
+    p.add_argument("-o", "--output", type=Path, required=batch, default=Path("output"))
+    if batch:
+        p.add_argument("-g", "--gene-list", required=True, type=Path)
+        p.add_argument("--no-enrich", dest="enrich", action="store_false")
+        p.add_argument("--no-resume", action="store_true")
+        p.add_argument("--force-wt", action="store_true")
+        p.add_argument("--gsea-libs", nargs="+")
+        p.add_argument("--ora-libs", nargs="+")
+    else:
+        p.add_argument("-g", "--genes", required=True, help="Comma-separated joint targets")
+        p.add_argument("--no-timestamp", action="store_true")
+        p.add_argument("--enrich", action="store_true")
+    p.add_argument("--sep", help="Default comma for CSV files, tab otherwise")
+    p.add_argument("--cells-in-rows", action="store_true")
+    p.add_argument("--oe-fold", type=float, default=2.)
+    p.add_argument("--edge-direction", choices=("incoming", "outgoing"), default="incoming")
+    p.add_argument("--fallback", choices=("none", "opposite", "correlation"), default="opposite")
+    p.add_argument("--species", choices=("human", "mouse"), default="human")
+    p.add_argument("-n", "--n-nets", type=int, default=10)
+    p.add_argument("-c", "-s", "--n-cells", "--n-samp-cells", type=int,
+                   default=None if batch else 500)
+    p.add_argument("--all-cells", "--no-bootstrap", action="store_true")
+    p.add_argument("--n-comp", type=int, default=3)
+    p.add_argument("--q", "--q-thresh", type=float, default=.9)
+    p.add_argument("--strict-lambda", type=float, default=0.)
+    p.add_argument("--ma-dim", type=int, default=2)
+    p.add_argument("--seed", type=int, default=42)
+    p.add_argument("--min-lib-size", type=float, default=1000)
+    p.add_argument("--min-percent", type=float, default=.05)
+    p.add_argument("--min-exp-avg", type=float, default=.05)
+    p.add_argument("--no-cpm", action="store_true")
+    p.add_argument("--pc-method", choices=("exact", "randomized"), default="exact")
+    p.add_argument("--td-method", choices=("cp", "mean"), default="cp")
+    p.add_argument("--td-k", type=int, default=3)
+    p.add_argument("--td-max-iter", type=int, default=1000)
+    p.add_argument("--rng-mode", choices=("r", "numpy"), default="r")
+    p.add_argument("--empirical-null", action="store_true")
+    return p
+
+
+def read_matrix(args):
+    csv = args.input.lower().endswith((".csv", ".csv.gz", ".csv.bz2", ".csv.xz"))
+    sep = args.sep or ("," if csv else "\t")
+    if sep.lower() in ("tab", "\\t"):
+        sep = "\t"
+    # Preserve literal symbols such as NA and leading zeros.
+    frame = pd.read_csv(args.input, sep=sep, keep_default_na=False,
+                        dtype=str if args.cells_in_rows else {0: str})
+    if frame.shape[1] < 2:
+        raise ValueError("Expected at least one data column, check --sep")
+    data = frame.set_index(frame.columns[0])
+    if args.cells_in_rows:
+        data = data.T.apply(pd.to_numeric, errors="raise")
+    data.index = data.index.astype(str)
+    return data
+
+
+def resolve(targets, index):
+    folded = {}
+    for name in index:
+        folded.setdefault(name.casefold(), []).append(name)
+    resolved = []
+    for name in targets:
+        name = name.strip()
+        matches = [name] if name in index else folded.get(name.casefold(), [])
+        if len(matches) != 1:
+            raise ValueError(f"Missing or ambiguous target: {name!r}")
+        symbol = matches[0]
+        if not symbol or symbol in (".", "..") or any(c in symbol for c in "/\\\n\r\t"):
+            raise ValueError(f"Invalid output name: {symbol!r}")
+        resolved.append(symbol)
+    if not resolved:
+        raise ValueError("No targets specified")
+    return list(dict.fromkeys(resolved))
+
+
+def network_options(a):
+    return dict(
+        n_nets=a.n_nets, n_samp_cells=None if a.all_cells else a.n_cells,
+        n_comp=a.n_comp, q=a.q, strict_lambda=a.strict_lambda, random_state=a.seed,
+        qc_kws=dict(min_lib_size=a.min_lib_size, min_percent=a.min_percent,
+                    min_exp_avg=a.min_exp_avg),
+        cpm=not a.no_cpm, pc_method=a.pc_method, td_method=a.td_method,
+        td_k=a.td_k, td_max_iter=a.td_max_iter, rng_mode=a.rng_mode,
+    )
+
+
+def perturbation_options(a):
+    return dict(oe_fold=a.oe_fold, edge_direction=a.edge_direction, fallback=a.fallback,
+                ma_dim=a.ma_dim, empirical_null=a.empirical_null)
+
+
+def save_json(path, value):
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(value, indent=2, sort_keys=True, allow_nan=False) + "\n")
+    tmp.replace(path)
 
 
 def main():
-    parser = argparse.ArgumentParser(
-        description="virt_overexpression — CUDA-native single-cell virtual gene overexpression",
-        formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog="""
-Examples:
-  virt_overexpression -i expr.tsv -g ETS1
-  virt_overexpression -i expr.tsv -g ETS1 -n 10 -c 500 --oe-fold 2.0
-  virt_overexpression -i expr.tsv -g ETS1,FOXP3 --all-cells --no-bootstrap
-  virt_overexpression -i expr.tsv -g ETS1 --oe-fold 1.5 --enrich
-""",
-    )
-    parser.add_argument("-i", "--input", required=True,
-                        help="Path to expression matrix (tsv/csv, genes × cells)")
-    parser.add_argument("-g", "--genes", required=True,
-                        help="Gene name(s) to overexpress (comma-separated)")
-    parser.add_argument("--oe-fold", type=float, default=2.0,
-                        help="Overexpression fold factor (default: 2.0)")
-    parser.add_argument("-o", "--output", default="./output",
-                        help="Output directory (default: ./output_TAG_TIMESTAMP)")
-    parser.add_argument("--no-timestamp", action="store_true",
-                        help="Do not append timestamp to output directory")
-    parser.add_argument("--enrich", action="store_true",
-                        help="Run enrichment analysis (GSEA + ORA) after overexpression")
-    parser.add_argument("--species", default=None,
-                        choices=["human", "mouse"],
-                        help="Species for enrichment databases (default: human)")
-    parser.add_argument("-n", "--n-nets", type=int, default=10,
-                        help="Number of bootstrap networks (default: 10)")
-    parser.add_argument("-c", "--n-cells", type=int, default=500,
-                        help="Cells per subsample (default: 500)")
-    parser.add_argument("--all-cells", action="store_true",
-                        help="Use all cells (no subsampling)")
-    parser.add_argument("--no-bootstrap", action="store_true",
-                        help="Use all cells in each network (no cell subsampling)")
-    parser.add_argument("--n-comp", type=int, default=3,
-                        help="PC components per gene regression (default: 3)")
-    parser.add_argument("--q", type=float, default=0.95,
-                        help="Quantile threshold for edge pruning (default: 0.95)")
-    parser.add_argument("--strict-lambda", type=float, default=0.0,
-                        help="Direction pruning strength (default: 0)")
-    parser.add_argument("--ma-dim", type=int, default=2,
-                        help="Manifold alignment dimension (default: 2)")
-    parser.add_argument("--seed", type=int, default=42,
-                        help="Random seed (default: 42)")
-    parser.add_argument("--min-lib-size", type=float, default=1000,
-                        help="Min library size per cell (default: 1000)")
-    parser.add_argument("--min-percent", type=float, default=0.05,
-                        help="Min fraction of cells expressing a gene (default: 0.05)")
-    parser.add_argument("--sep", default="\t",
-                        help="Field separator in input file (default: tab)")
-
+    parser = parser_for()
     args = parser.parse_args()
-
-    n_samp_cells = None if (args.all_cells or args.no_bootstrap) else args.n_cells
-    n_nets = args.n_nets
-    oe_genes = [g.strip() for g in args.genes.split(",")]
-
-    if not args.all_cells and not args.no_bootstrap and n_samp_cells <= 500:
-        print(f"  [!] Subsampling {n_samp_cells} cells may miss OE gene effects.")
-        print(f"      Consider --all-cells or -c with a larger value for robust results.")
-
+    try:
+        data = read_matrix(args)
+        names = resolve(args.genes.split(","), data.index)
+        options = {**network_options(args), **perturbation_options(args)}
+        model = scTenifoldOECUDA(data, names, **options)
+        result = model.run()
+    except ValueError as exc:
+        parser.error(str(exc))
+    tag = "_".join(names[:3])
+    out = args.output
     if not args.no_timestamp:
-        tag = "_".join(oe_genes[:3])
-        ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-        args.output = os.path.join(args.output, f"{tag}_n{n_nets}_{ts}")
-
-    print("=" * 60)
-    print("  virt_overexpression — CUDA Virtual Gene Overexpression")
-    print("=" * 60)
-    print(f"  Input:       {args.input}")
-    print(f"  OE genes:    {oe_genes}")
-    print(f"  OE fold:     {args.oe_fold}")
-    print(f"  N networks:  {n_nets}  |  Cells/sample: "
-          f"{'ALL' if n_samp_cells is None else n_samp_cells}")
-    print(f"  Output:      {args.output}")
+        out = out / f"{tag}_n{args.n_nets}_{datetime.now():%Y%m%d_%H%M%S_%f}"
+    out.mkdir(parents=True, exist_ok=True)
+    path = out / f"overexpression_{tag}_d_regulation.csv"
+    result.to_csv(path, index=False)
+    save_json(path.with_suffix(".json"), {
+        "version": __version__, "virt_knock": virt_knock.__version__,
+        "targets": names, "options": options, "actions": result.attrs["oe_actions"],
+    })
+    print(f"Results saved to {path}")
+    print(result.head(20).to_string(index=False))
     if args.enrich:
-        species_label = args.species or "human"
-        print(f"  Enrichment:  GSEA + ORA ({species_label}: GO, KEGG, Reactome)")
-    print("=" * 60)
-
-    print("\n[1] Loading data ...")
-    sep = "\t" if args.sep.lower() in ("tab", "\\t", "\t") else args.sep
-    data = pd.read_csv(args.input, sep=sep, index_col=0)
-    print(f"  Loaded: {data.shape[0]} genes × {data.shape[1]} cells")
-
-    resolved = []
-    for g in oe_genes:
-        if g in data.index:
-            resolved.append(g)
-        else:
-            matches = [x for x in data.index if x.upper() == g.upper()]
-            if matches:
-                print(f"  Note: '{g}' → '{matches[0]}'")
-                resolved.append(matches[0])
-            else:
-                print(f"  Warning: '{g}' not found, skipping")
-    if not resolved:
-        print("  ERROR: no valid OE genes found")
-        sys.exit(1)
-
-    sc = scTenifoldOECUDA(
-        data=data,
-        oe_genes=resolved,
-        oe_fold=args.oe_fold,
-        n_nets=n_nets,
-        n_samp_cells=n_samp_cells,
-        n_comp=args.n_comp,
-        q=args.q,
-        strict_lambda=args.strict_lambda,
-        ma_dim=args.ma_dim,
-        random_state=args.seed,
-        qc_kws={
-            "min_lib_size": args.min_lib_size,
-            "remove_outlier_cells": True,
-            "min_percent": args.min_percent,
-            "min_exp_avg": 0.05,
-            "min_exp_sum": 25,
-        },
-    )
-
-    t0 = time.perf_counter()
-    result = sc.run()
-    elapsed = time.perf_counter() - t0
-
-    os.makedirs(args.output, exist_ok=True)
-    gene_tag = "_".join(resolved[:3])
-    reg_path = os.path.join(
-        args.output, f"overexpression_{gene_tag}_d_regulation.csv"
-    )
-    result.to_csv(reg_path)
-    print(f"\n  Results saved to: {reg_path}")
-
-    print(f"\n{'=' * 60}")
-    print(f"  Top 20 differentially regulated genes (overexpression):")
-    print(f"{'=' * 60}")
-    print(result.head(20).to_string())
-    print(f"\n  Total wall time: {elapsed:.1f}s")
-
-    if args.enrich:
-        from .enrichment import run_enrichment_all
-        run_enrichment_all(
-            dreg_df=result,
-            out_dir=os.path.join(args.output, "enrichment"),
-            species=args.species,
-            verbose=True,
-        )
+        run_enrichment_all(result, str(out / "enrichment"), species=args.species)
 
 
 if __name__ == "__main__":

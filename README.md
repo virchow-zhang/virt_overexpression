@@ -1,282 +1,126 @@
-# virt_overexpression — CUDA-Native Single-Cell Virtual Gene Overexpression
+# virt_overexpression
 
-[![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/downloads/)
-[![CUDA](https://img.shields.io/badge/CUDA-12.x-green.svg)](https://developer.nvidia.com/cuda-toolkit)
-[![PyTorch](https://img.shields.io/badge/PyTorch-2.0+-ee4c2c.svg)](https://pytorch.org)
-[![License: MIT](https://img.shields.io/badge/license-MIT-yellow.svg)](LICENSE)
+Model a change in positive edge weights on a single-cell regulatory network.
+Version **0.2.0** uses the network preparation and directed alignment functions
+from [virt_knock 0.6.3](https://github.com/virchow-zhang/virt_knock/tree/96f92aa0e51627c7b448ba6c81ac0457faa7c58e).
+The two packages have independent version numbers.
 
-**GPU-accelerated virtual gene overexpression** — the OE companion to [virt_knock](https://github.com/virchow-zhang/virt_knock).
+**Interpretation.** A fold of 2 doubles selected edge weights in a fitted
+network. It does not double observed RNA counts or establish a causal effect.
+The OE rule is a heuristic. The [scTenifoldKnk paper](https://doi.org/10.1016/j.patter.2022.100434)
+describes the underlying knockout framework. No equivalence to a separate
+R overexpression implementation has been established.
 
-Built on the scTenifold framework, `virt_overexpression` simulates **quantitative gene overexpression** (default 2-fold) by amplifying the positive incoming regulatory edges of the target gene in the consensus gene regulatory network (GRN). Reuses `virt_knock`'s CUDA-accelerated pipeline for ~5–7× faster PC network construction compared to CPU.
+## Install
 
-> **Pair with `virt_knock` for full KO + OE dual-mode analysis**:
-> - `virt_knock` → simulate gene knockout (zero out regulatory edges)
-> - `virt_overexpression` → simulate gene overexpression (amplify regulatory edges)
-
----
-
-## How It Works
-
-```
-Expression matrix          PC networks (bootstrap)        Manifold alignment          Differential regulation       Enrichment analysis
-(genes × cells)    ──►     (GPU randomized SVD)    ──►    (GPU Laplacian eigh)  ──►   (chi-square + FDR)    ──►   (GSEA + ORA)
-        │                          │                              │                          │                        │
-        ▼                          ▼                              ▼                          ▼                        ▼
-   QC filtering            Tensor decomposition            WT vs OE embedding         Ranked gene list          GO / KEGG / Reactome
-                          (bootstrap mean)                distance per gene         (p-value sorted)         pathway enrichment
-```
-
-### Overexpression Strategy
-
-The algorithm follows a **three-level fallback strategy** (matching the R `scTenifoldOverexpression` implementation):
-
-| Level | Condition | Operation |
-|-------|-----------|-----------|
-| **1** | Target gene's **row** (incoming edges) has positive values | Amplify positive edges × `oe_fold` |
-| **2** | Row has no positive edges, but **column** (outgoing edges) does | Use column as target, amplify × `oe_fold` |
-| **3** | Neither row nor column has positive edges | Spearman correlation-based edge imputation from expression data |
-
-This ensures robust results even for genes with sparse network connectivity.
-
----
-
-## Installation
+From this source tree with Python 3.10+ and Git, install the pinned GitHub
+backend and this package together. For an NVIDIA machine, first install the
+[PyTorch build](https://pytorch.org/get-started/locally/) for your driver.
 
 ```bash
-# Requires virt_knock (installed automatically as dependency)
-pip install torch --index-url https://download.pytorch.org/whl/cu126
-
-# Install virt_overexpression
-pip install "virt_overexpression[enrich] @ git+https://github.com/virchow-zhang/virt_overexpression.git"
+python -m pip install -r requirements.txt .
+# Optional enrichment
+python -m pip install -r requirements.txt ".[enrich]"
+virt_overexpression --version
 ```
 
-Or from source:
+Set `VIRT_KNOCK_DEVICE=cpu` or `VIRT_KNOCK_DEVICE=cuda` before import
+to force a backend. The default automatically selects CUDA when available.
+
+## Network and edge convention
+
+Use raw nonnegative counts with one gene per row, unique gene symbols in the
+first column and cell names in the header. The default WT follows the
+0.6.3 backend's QC, CPM normalization, exact PC regression, CP-ALS and
+orientation steps. **WT.loc[regulator, target]** is the directed edge from
+the regulator to the target. Use the prepared WT as-is.
+
+- The default `--edge-direction incoming` selects a target's **column**.
+  Use `outgoing` for its **row**. Negative weights remain untouched.
+- `--fallback opposite` (default) tries the other direction if the preferred
+  axis has no positive edges. It updates the selected axis in place.
+  `--fallback none` enforces a single direction.
+- `--fallback correlation` tries the opposite axis, then optionally imputes
+  missing weights on the preferred axis using post-QC expression. Only zero
+  positions with positive Spearman correlation are eligible. Up to 50 receive
+  the 75th percentile of positive WT weights times `(fold - 1) * rho / max_rho`.
+  No positive scale, constant targets or no candidates leave the target
+  unchanged. Treat these inferred edges as exploratory.
+- Each edge uses its original WT weight once, even for shared edges and
+  repeated symbols. Fold must be finite and at least 1. Fold 1 and unchanged
+  networks return zero distances and scores with both p-values equal to 1.
+- The backend computes directed manifold alignment and differential regulation.
+  Active targets are excluded by name from the reference mean squared
+  distance. Undefined statistics raise an error.
+
+## CLI
 
 ```bash
-git clone https://github.com/virchow-zhang/virt_overexpression.git
-cd virt_overexpression
-pip install -e ".[enrich]"
+virt_overexpression -i counts.tsv -g G0 -n 3 -c 500 --oe-fold 1.5
+virt_overexpression -i counts.csv.gz -g G0,G1 --all-cells -n 1 --fallback none
+virt_overexpression -i counts.tsv -g G0 --enrich --species mouse
+virt_overexpression --help
 ```
 
----
+Comma-separated targets are perturbed **jointly**. Missing or ambiguous symbols
+stop the command. CSV and TSV are recognized by suffix, with `--sep` as an
+override. Use `--cells-in-rows` only for transposed input. Both `--all-cells`
+and `--no-bootstrap` keep the requested network count. Use `-n 1` to fit a
+single network on all cells.
 
-## Quick Start
+The output directory contains a seven-column CSV and a JSON record of
+parameters, package versions, resolved targets and per-target actions. Reusing
+the same directory with `--no-timestamp` can replace existing outputs.
+Enrichment is optional and uses external services. ORA requires at least
+three distinct genes below the adjusted cutoff. A missing library result
+causes the combined enrichment call to fail.
 
-### CLI
-
-```bash
-# Basic overexpression (2-fold, default)
-virt_overexpression -i expression.tsv -g ETS1
-
-# Custom fold factor
-virt_overexpression -i expression.tsv -g ETS1 --oe-fold 1.5
-
-# Use all cells with multi-network averaging (recommended)
-virt_overexpression -i expression.tsv -g ETS1 --no-bootstrap -n 10
-
-# Overexpress with enrichment analysis (GSEA + ORA)
-virt_overexpression -i expression.tsv -g ETS1 --no-bootstrap -n 10 --enrich
-
-# Mouse-specific enrichment
-virt_overexpression -i expression.tsv -g Ets1 --no-bootstrap -n 10 --enrich --species mouse
-
-# Multiple genes
-virt_overexpression -i expression.tsv -g ETS1,FOXP3 -n 10 -c 500
-
-# Custom output
-virt_overexpression -i expression.tsv -g ETS1 -o ./results
-```
-
-### Python API
+## Python
 
 ```python
 import pandas as pd
-from virt_overexpression import scTenifoldOECUDA
+from virt_overexpression import scTenifoldOECUDA, virtual_overexpression
 
-# Load expression matrix (genes × cells)
-data = pd.read_csv("expression.tsv", sep="\t", index_col=0)
-
-# Run virtual overexpression (2-fold)
-sc = scTenifoldOECUDA(
-    data=data,
-    oe_genes=["Ets1"],
-    oe_fold=2.0,
-    n_nets=10,
-    n_samp_cells=500,
-    n_comp=3,
-    q=0.95,
-)
-result = sc.run()
-
-# Top differentially regulated genes
-print(result.head(20))
-
-# Save results
-result.to_csv("overexpression_results.csv")
+data = pd.read_csv("counts.tsv", sep="\t", index_col=0)
+model = scTenifoldOECUDA(data, "G0", oe_fold=2, n_nets=3, n_samp_cells=500)
+model.prepare()
+scores = model.run()
+print(scores.head(), scores.attrs["oe_actions"])
+joint = model.run(["G0", "G1"])  # same WT, new joint scenario
+perturbed = virtual_overexpression(model.wt_tensor, "G0", 1.5, fallback="none")
 ```
 
-### Low-level API
+Use `edge_direction="outgoing"` for row-first selection. For the legacy
+approximation, use `cpm=False, pc_method="randomized", td_method="mean",
+q=0.95, rng_mode="numpy"`. These settings do not reproduce historical bugs.
+The randomized backend needs at least 13 sampled cells and supports up to 13
+components. Use the default exact method for other sizes.
 
-```python
-from virt_overexpression import virtual_overexpression
-from virt_knock.core import (
-    run_qc, build_pc_networks, tensor_decompose_mean,
-    strict_direction, manifold_alignment, differential_regulation,
-)
-
-# 1. QC
-qc_data = run_qc(data, min_lib_size=1000)
-
-# 2. Build PC networks (GPU)
-networks = build_pc_networks(qc_data, n_nets=10, n_samp_cells=500)
-
-# 3. Tensor decomposition
-wt_tensor = tensor_decompose_mean(networks, qc_data.index)
-
-# 4. Overexpression (custom fold)
-oe_tensor = virtual_overexpression(
-    wt_tensor, ["Ets1"], oe_fold=2.0, expression_data=qc_data
-)
-
-# 5. Manifold alignment (GPU)
-ma = manifold_alignment(wt_tensor, oe_tensor, d=2)
-
-# 6. Differential regulation
-result = differential_regulation(ma, ko_genes=["Ets1"])
-```
-
----
-
-## Enrichment Analysis
-
-```python
-from virt_overexpression import run_enrichment_all
-
-# Human (default)
-run_enrichment_all(dreg_df=result, out_dir="./enrichment")
-
-# Mouse
-run_enrichment_all(dreg_df=result, out_dir="./enrichment_mouse", species="mouse")
-
-# Custom libraries
-run_enrichment_all(
-    dreg_df=result,
-    out_dir="./enrichment_custom",
-    gsea_libraries=["KEGG_2021_Human", "Reactome_2022"],
-    ora_libraries=["KEGG_2021_Human"],
-)
-```
-
-Run GSEA prerank on all genes ranked by Z-score and/or ORA on significantly regulated genes — identical interface to virt_knock.
-
----
-
-## CLI Reference
-
-| Flag | Default | Description |
-|------|---------|-------------|
-| `-i`, `--input` | *(required)* | Expression matrix (tsv/csv, genes × cells) |
-| `-g`, `--genes` | *(required)* | Gene name(s) to overexpress (comma-separated) |
-| `--oe-fold` | `2.0` | Overexpression fold factor |
-| `-o`, `--output` | `./output` | Base output directory |
-| `--no-timestamp` | `false` | Disable timestamped subdirectory |
-| `--enrich` | `false` | Run enrichment analysis (GSEA + ORA) |
-| `--species` | `human` | Species for enrichment (`human` or `mouse`) |
-| `-n`, `--n-nets` | `10` | Number of bootstrap networks |
-| `-c`, `--n-cells` | `500` | Cells per subsample |
-| `--all-cells` | `false` | Use all cells |
-| `--no-bootstrap` | `false` | No cell subsampling |
-| `--n-comp` | `3` | PC components per gene regression |
-| `--q` | `0.95` | Edge pruning quantile |
-| `--ma-dim` | `2` | Manifold alignment dimension |
-| `--seed` | `42` | Random seed |
-
----
-
-## Output Structure
-
-```
-output/Ets1_n10_20260607_120000/
-├── overexpression_Ets1_d_regulation.csv     # 7 columns: Gene, Distance, Z, FC, p-value, adjusted_p-value
-└── enrichment/                              # Only with --enrich
-    ├── gsea/
-    │   ├── gsea_GO_Biological_Process_2023/
-    │   ├── gsea_KEGG_2021_Human/
-    │   └── gsea_Reactome_2022/
-    └── ora/
-        ├── ora_GO_Biological_Process_2023/
-        ├── ora_KEGG_2021_Human/
-        └── ora_Reactome_2022/
-```
-
----
-
-## Input Format
-
-Tab-separated expression matrix:
-
-```
-Gene    Cell_1  Cell_2  ...  Cell_N
-Xkr4    0.0     0.0     ...  1.2
-Ets1    3.5     2.1     ...  0.0
-...     ...     ...     ...  ...
-```
-
-- First column: gene names (unique)
-- First row: cell barcodes
-- Values: raw or normalised expression counts
-
----
-
-## Batch Pipeline
-
-The `examples/batch_oe.py` script runs overexpression on all genes in a list, reusing the shared WT tensor:
+## Independent targets and resume
 
 ```bash
-# Full analysis with enrichment
-python examples/batch_oe.py \
-    --matrix expression.csv.gz \
-    --gene-list oe_genes.txt \
-    --output ./output_batch
-
-# GPU-only mode (skip enrichment)
-python examples/batch_oe.py \
-    --matrix expression.csv.gz \
-    --gene-list oe_genes.txt \
-    --output ./output_batch \
-    --no-enrich
-
-# Custom fold factor
-python examples/batch_oe.py \
-    --matrix expression.csv.gz \
-    --gene-list oe_genes.txt \
-    --output ./output_batch \
-    --oe-fold 1.5
+python examples/batch_oe.py -m counts.csv.gz -g genes.txt -o results --no-enrich
+python examples/batch_oe.py -m counts.csv.gz -g genes.txt -o results --species mouse
 ```
 
-Resume-friendly — re-running skips genes whose results already exist.
+Use one symbol per line. Each target is evaluated against one shared WT.
+Batch defaults to all cells and enables enrichment unless `--no-enrich` is
+specified. A manifest checks the input contents, network settings, backend
+and WT file. Per-target state records the WT generation, perturbation
+settings, score checksum and enrichment completion separately. Failed
+enrichments can be retried without recomputing scores. `--force-wt` rebuilds
+the network and invalidates scores. `--no-resume` recomputes scores only.
+The log and summary cover the current list, including reused scores. Keep
+separate directories for unrelated analyses. Older files are left in place.
 
----
+## Validation
 
-## Dependencies
+```bash
+python -m pip install pytest
+VIRT_KNOCK_DEVICE=cpu python -m pytest -q
+# On an NVIDIA machine with the package installed
+VIRT_KNOCK_DEVICE=cuda python -m pytest -q
+python benchmark/parity.py
+```
 
-- [virt_knock](https://github.com/virchow-zhang/virt_knock) — GPU-accelerated scTenifoldKnk pipeline (automatically installed)
-- PyTorch 2.0+ with CUDA
-- numpy, pandas, scipy, tqdm
-- gseapy (optional, for enrichment analysis)
-
----
-
-## Citation
-
-If you use `virt_overexpression`, please cite:
-
-- **Method**: Osorio, D. et al. (2022). *scTenifoldKnk: An efficient virtual knockout tool for gene function predictions via single-cell gene regulatory network perturbation.* Patterns, 3(3), 100434. [DOI: 10.1016/j.patter.2022.100434](https://doi.org/10.1016/j.patter.2022.100434)
-- **GPU acceleration**: [virt_knock](https://github.com/virchow-zhang/virt_knock) — CUDA-native implementation of scTenifoldKnk
-- **Software**: `virt_overexpression` (this repository)
-
----
-
-## License
-
-MIT — see [LICENSE](LICENSE) for details.
+See [AUDIT.md](AUDIT.md) for the migration review and limitations.
